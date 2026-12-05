@@ -145,14 +145,21 @@ def parse_allow_list(text):
 
 
 def check_rp_id(entry, request):
-    """Tie one credential to the requesting relying party."""
+    """Tie one credential to the requesting relying party.
+
+    The credential rpId must be exactly the request rpId or a strict
+    subdomain of it (the request rpId is the parent domain).  The dot
+    boundary is mandatory: ``evil-example.org`` must not match
+    ``example.org`` through a raw suffix, and the reverse suffix
+    orientation is never accepted either.
+    """
     result = {"state": "rejected", "reason": ""}
     host = str(entry.get("rpId", ""))
     wanted = request["rpId"]
-    if not host.endswith(wanted):
-        result["reason"] = "rp_id_mismatch"
+    if host == wanted or host.endswith("." + wanted):
+        result["state"] = "ok"
         return result
-    result["state"] = "ok"
+    result["reason"] = "rp_id_mismatch"
     return result
 
 
@@ -167,9 +174,10 @@ def filter_credentials(entries, request):
     for entry in entries:
         if check_rp_id(entry, request)["state"] != "ok":
             continue
-        if entry["alg"] > 0:
+        if entry.get("alg") not in ALGS:
             continue
-        # transport hints are advisory
+        if not (set(entry.get("transports", ())) & accepted):
+            continue
         kept.append(entry)
     if not kept:
         result["reason"] = "no_credentials"
@@ -179,17 +187,24 @@ def filter_credentials(entries, request):
 
 
 def score_credential(entry, request):
-    """Rank one credential for this request."""
+    """Rank one credential for this request.
+
+    Base score is 10.  The three verification points are awarded only when
+    the request policy is ``required`` and the credential carries the user
+    verified flag.  Transport points follow the canonical priority order
+    internal (4), hybrid (3), wired/usb (2), near-field/nfc (1), taking the
+    best transport the credential offers; a resident key adds one point.
+    """
     score = 10
-    if entry["uv"]:
+    if request.get("userVerification") == "required" and entry.get("uv"):
         score += 3
     rank = 0
     for position, transport in enumerate(TRANSPORTS):
-        if transport in entry["transports"]:
+        if transport in entry.get("transports", ()):
             rank = len(TRANSPORTS) - position
             break
     score += rank
-    if entry["rk"]:
+    if entry.get("rk"):
         score += 1
     return score
 
@@ -202,7 +217,10 @@ def select_credential(entries, request):
         return result
     scored = [(entry, score_credential(entry, request)) for entry in entries]
     top = max(value for _, value in scored)
-    chosen = next(entry for entry, value in scored if value == top)
+    winners = [entry for entry, value in scored if value == top]
+    # Identifier grammar is ASCII, so byte order matches the encoded key;
+    # min() over all winners makes the result independent of input order.
+    chosen = min(winners, key=lambda entry: entry["id"].encode("ascii"))
     result.update(
         state="ok",
         credential=chosen,
@@ -213,15 +231,20 @@ def select_credential(entries, request):
 
 
 def check_flags(entry, request):
-    """Apply the assertion flag policy to one credential."""
+    """Apply the assertion flag policy to one credential.
+
+    User presence is always required; a required user-verification policy
+    additionally demands the uv flag; a backed-up flag may only be set when
+    the backup-eligible flag is set.
+    """
     result = {"state": "rejected", "reason": ""}
-    if not entry["up"] and entry["rk"]:
+    if not entry.get("up", False):
         result["reason"] = "user_presence_missing"
         return result
-    if request["userVerification"] == "required" and not entry["uv"] and entry["rk"]:
+    if request.get("userVerification") == "required" and not entry.get("uv", False):
         result["reason"] = "user_verification_missing"
         return result
-    if entry["bs"] and not entry["be"] and entry["rk"]:
+    if entry.get("bs", False) and not entry.get("be", False):
         result["reason"] = "backup_state_inconsistent"
         return result
     result["state"] = "ok"
@@ -230,10 +253,17 @@ def check_flags(entry, request):
 
 def _reject(result, stage, reason):
     result["state"] = "rejected"
-    result["stage"] = STAGES[max(0, STAGES.index(stage) - 1)]
+    index = STAGES.index(stage)
+    # The rejection point is the endpoint of the trace: report the stage that
+    # actually failed and the prefix of stages walked up to and including it.
+    result["stage"] = stage
     result["reason"] = reason
-    result["stages"] = list(STAGES[: STAGES.index(stage)])
+    result["stages"] = list(STAGES[: index + 1])
+    # Roll back every selected output so a rejected run cannot leak a
+    # credential identifier, relying party or score table.
     result["credential"] = ""
+    result["rpId"] = ""
+    result["scores"] = ()
     return result
 
 
